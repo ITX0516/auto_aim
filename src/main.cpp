@@ -19,8 +19,8 @@ int main()
 
     // hsv阈值处理
     Mat mask, mask1, mask2;
-    cv::inRange(hsv, cv::Scalar(0, 100, 150), cv::Scalar(15, 255, 255), mask1);
-    cv::inRange(hsv, cv::Scalar(170, 100, 150), cv::Scalar(179, 255, 255), mask2);
+    inRange(hsv, Scalar(0, 80, 150), Scalar(25, 255, 255), mask1);
+    inRange(hsv, Scalar(170, 80, 150), Scalar(179, 255, 255), mask2);
     mask = mask1 | mask2;
 
     // 形态学去噪
