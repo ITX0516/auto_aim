@@ -96,12 +96,21 @@ static bool findArmorPair(const std::vector<LightBar> &bars, int &bestI, int &be
     {
         for (size_t j = i + 1; j < bars.size(); ++j)
         {
-            const LightBar &L = bars[i];
-            const LightBar &R = bars[j];
-            if (L.center.x > R.center.x)
+            // [纠错] 原来写的是 `if (L.center.x > R.center.x) continue;`
+            //        但 i<j 只是 vector 的下标顺序，findContours 给出的轮廓顺序并不保证左灯条在前；
+            //        如果右边灯条先被找到，这一对就会被直接跳过 -> 静止时画面不变、顺序固定 -> 一直 NO，
+            //        动起来时轮廓顺序偶尔变了才有命中（这就是“动起来识别更多”的 bug 来源）。
+            //        现在改为自己按 x 坐标决定谁是左、谁是右。
+            const LightBar *pL = &bars[i];
+            const LightBar *pR = &bars[j];
+            if (pL->center.x > pR->center.x)
             {
-                continue; // 保证 L 在左、R 在右
+                const LightBar *tmp = pL;
+                pL = pR;
+                pR = tmp;
             }
+            const LightBar &L = *pL;
+            const LightBar &R = *pR;
 
             float lenMin = std::min(L.length, R.length);
             float lenMax = std::max(L.length, R.length);
@@ -128,6 +137,27 @@ static bool findArmorPair(const std::vector<LightBar> &bars, int &bestI, int &be
         }
     }
     return bestI >= 0;
+}
+
+// [新增·调试] 检查一对灯条（L 左 R 右）为什么不能配对，返回带数值的原因；能配对返回空字符串
+static std::string pairRejectReason(const LightBar &L, const LightBar &R)
+{
+    float lenMin = std::min(L.length, R.length);
+    float lenMax = std::max(L.length, R.length);
+    float lenAvg = 0.5f * (L.length + R.length);
+    float dy = std::fabs(L.center.y - R.center.y);
+    float gap = R.center.x - L.center.x;
+    if (lenMin / lenMax < PAIR_MIN_LEN_RATIO)
+        return "len " + std::to_string((int)lenMin) + "/" + std::to_string((int)lenMax);
+    if (std::fabs(L.tilt - R.tilt) > PAIR_MAX_TILT_DIFF)
+        return "tilt " + std::to_string((int)L.tilt) + "/" + std::to_string((int)R.tilt);
+    if (dy > PAIR_MAX_DY_RATIO * lenAvg)
+        return "dy " + std::to_string((int)dy);
+    if (gap < PAIR_MIN_GAP_RATIO * lenAvg)
+        return "gap-small " + std::to_string((int)gap);
+    if (gap > PAIR_MAX_GAP_RATIO * lenAvg)
+        return "gap-big " + std::to_string((int)gap);
+    return "";
 }
 
 // [改动] 从基准模式的循环里抽出来的函数：画装甲板（绿框/黄点/红点），返回装甲板中心
@@ -279,6 +309,43 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
                 msg += "  armor NO";
             }
             putText(res, msg, Point(8, 24), FONT_HERSHEY_SIMPLEX, 0.6, Scalar(0, 255, 255), 2);
+
+            // [新增·调试] 没配上时，在第二行显示“哪条配对条件卡住了”（带数值）
+            if (!found)
+            {
+                std::string why = "";
+                if (bars.size() < 2)
+                {
+                    why = "need 2 bars (have " + std::to_string((int)bars.size()) + ")";
+                }
+                else
+                {
+                    for (size_t a = 0; a < bars.size() && why.empty(); ++a)
+                    {
+                        for (size_t b = a + 1; b < bars.size() && why.empty(); ++b)
+                        {
+                            const LightBar *pL = &bars[a];
+                            const LightBar *pR = &bars[b];
+                            if (pL->center.x > pR->center.x)
+                            {
+                                const LightBar *tmp = pL;
+                                pL = pR;
+                                pR = tmp;
+                            }
+                            std::string r = pairRejectReason(*pL, *pR);
+                            if (!r.empty())
+                            {
+                                why = "FAIL: " + r;
+                            }
+                        }
+                    }
+                    if (why.empty())
+                    {
+                        why = "FAIL: ?";
+                    }
+                }
+                putText(res, why, Point(8, 48), FONT_HERSHEY_SIMPLEX, 0.55, Scalar(0, 128, 255), 2);
+            }
 
             imshow("1_src", frame);
             imshow("2_mask", m);
