@@ -6,10 +6,11 @@ using namespace cv;
 int main()
 {
     // 读取图片
-    Mat src = imread("/home/kk/projects/auto_aim/material/red_armor.png", IMREAD_COLOR);
+    Mat src = imread("material/red_armor.png", IMREAD_COLOR);
     if (src.empty())
     {
         std::cout << "读取图片失败,请检查图片路径" << std::endl;
+        return -1;
     }
 
     // hsv转换
@@ -50,8 +51,14 @@ int main()
     std::cout << "找到轮廓数为:" << valid << std::endl;
     
     //显示
+    namedWindow("1_src", WINDOW_NORMAL);
+    namedWindow("2_hsv_mask", WINDOW_NORMAL);
+    namedWindow("3_contours", WINDOW_NORMAL);
     imshow("1_src",src);
     imshow("2_hsv_mask",mask);
     imshow("3_contours", result);
     waitKey(0);
+    
+    return 0;
+    
 }
