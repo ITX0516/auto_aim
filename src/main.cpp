@@ -4,10 +4,11 @@
 #include <string>
 #include <cmath>     // [新增] atan2 / fabs
 #include <algorithm> // [新增] std::min / std::max
+#include <cstdlib>   // [新增] std::getenv
 
 using namespace cv;
 
-// ===================== [新增] 灯条筛选 + 配对（本次改动） =====================
+// ===================== [新增] 灯条筛选 + 配对 =====================
 // 一条灯条候选：由轮廓的最小外接旋转矩形得到
 struct LightBar
 {
@@ -43,10 +44,120 @@ const float  PAIR_MAX_TILT_DIFF = 15.0f; // 两条倾角差 <= 15°
 const float  PAIR_MAX_DY_RATIO  = 0.5f;  // 中心高度差 <= 0.5×平均灯条长
 const float  PAIR_MIN_GAP_RATIO = 1.0f;  // 水平间距 >= 1.0×平均灯条长
 const float  PAIR_MAX_GAP_RATIO = 8.0f;  // 水平间距 <= 8.0×平均灯条长
-// ============================================================================
 
-int main()
+// [改动] 从基准模式的循环里抽出来的函数：从轮廓里筛出灯条候选并画蓝框。
+// minAspect / minArea 做成参数，调试模式里可以用滑块实时改。
+static std::vector<LightBar> filterLightBars(const std::vector<std::vector<Point>> &contours,
+                                             Mat &result, float minAspect, double minArea)
 {
+    std::vector<LightBar> bars;
+    for (size_t j = 0; j < contours.size(); ++j)
+    {
+        double area = contourArea(contours[j]);
+        if (area < minArea || area > BAR_MAX_AREA)
+        {
+            continue;
+        }
+        RotatedRect rr = minAreaRect(contours[j]);
+        float len = std::max(rr.size.width, rr.size.height);
+        float wid = std::min(rr.size.width, rr.size.height);
+        if (wid < 1.0f)
+        {
+            continue; // 防止除 0
+        }
+        float aspect = len / wid;
+        float tilt = barTilt(rr);
+        if (aspect < minAspect || tilt > BAR_MAX_TILT)
+        {
+            continue; // 不够细长 / 不够竖直
+        }
+        LightBar b;
+        b.rect = rr;
+        b.bbox = boundingRect(contours[j]);
+        b.center = rr.center;
+        b.length = len;
+        b.width = wid;
+        b.tilt = tilt;
+        b.area = area;
+        bars.push_back(b);
+
+        rectangle(result, b.bbox, Scalar(255, 0, 0), 1); // 蓝框：灯条候选
+    }
+    return bars;
+}
+
+// [改动] 从基准模式的循环里抽出来的函数：两两配对，找最像装甲板的一对灯条
+static bool findArmorPair(const std::vector<LightBar> &bars, int &bestI, int &bestJ)
+{
+    bestI = -1;
+    bestJ = -1;
+    double bestScore = 1e9;
+    for (size_t i = 0; i < bars.size(); ++i)
+    {
+        for (size_t j = i + 1; j < bars.size(); ++j)
+        {
+            const LightBar &L = bars[i];
+            const LightBar &R = bars[j];
+            if (L.center.x > R.center.x)
+            {
+                continue; // 保证 L 在左、R 在右
+            }
+
+            float lenMin = std::min(L.length, R.length);
+            float lenMax = std::max(L.length, R.length);
+            float lenAvg = 0.5f * (L.length + R.length);
+            float dy = std::fabs(L.center.y - R.center.y);
+            float gap = R.center.x - L.center.x;
+
+            if (lenMin / lenMax < PAIR_MIN_LEN_RATIO) continue;            // 高度不搭
+            if (std::fabs(L.tilt - R.tilt) > PAIR_MAX_TILT_DIFF) continue; // 倾斜不搭
+            if (dy > PAIR_MAX_DY_RATIO * lenAvg) continue;                 // 上下错位太多
+            if (gap < PAIR_MIN_GAP_RATIO * lenAvg) continue;               // 太近
+            if (gap > PAIR_MAX_GAP_RATIO * lenAvg) continue;               // 太远
+
+            // 打分：角度差、长度差、上下错位，越小越好
+            double score = std::fabs(L.tilt - R.tilt) / PAIR_MAX_TILT_DIFF
+                         + (1.0 - lenMin / lenMax) / (1.0 - PAIR_MIN_LEN_RATIO)
+                         + dy / (PAIR_MAX_DY_RATIO * lenAvg);
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestI = (int)i;
+                bestJ = (int)j;
+            }
+        }
+    }
+    return bestI >= 0;
+}
+
+// [改动] 从基准模式的循环里抽出来的函数：画装甲板（绿框/黄点/红点），返回装甲板中心
+static Point2f drawArmor(Mat &result, const LightBar &L, const LightBar &R)
+{
+    Rect armorBox = L.bbox | R.bbox; // 两个灯条外框合并 = 装甲板外框
+    Point2f armorCenter(armorBox.x + armorBox.width / 2.0f,
+                        armorBox.y + armorBox.height / 2.0f);
+
+    rectangle(result, armorBox, Scalar(0, 255, 0), 2);     // 绿框：装甲板
+    circle(result, L.center, 3, Scalar(0, 255, 255), -1);  // 黄点：灯条中心
+    circle(result, R.center, 3, Scalar(0, 255, 255), -1);
+    line(result, L.center, R.center, Scalar(0, 255, 0), 1);
+    circle(result, armorCenter, 4, Scalar(0, 0, 255), -1); // 红点：装甲板中心
+    return armorCenter;
+}
+// ==================================================================
+
+int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 int main()）
+{
+    // [新增] 命令行参数：--debug 进入 VNC 桌面实时调试模式
+    bool debugMode = false;
+    for (int k = 1; k < argc; ++k)
+    {
+        if (std::string(argv[k]) == "--debug")
+        {
+            debugMode = true;
+        }
+    }
+
     // 调用摄像头
     VideoCapture cap;
     std::string pipe = "libcamerasrc ! video/x-raw,width=640,height=480,format=BGRx "
@@ -83,6 +194,115 @@ int main()
         cap >> src;
     }
     std::cout << "预热完成" << std::endl;
+
+    // ===================== [新增] 调试模式（VNC 桌面） =====================
+    // 用法：在 VNC 桌面里打开终端，cd ~/auto_aim && ./build/auto_aim --debug
+    //   - 摄像头持续取帧，实时显示 1_src / 2_mask / 3_result 三个窗口
+    //   - 0_ctrl 窗口里的滑块实时调：S下限、V下限、红H上限、长宽比×10、最小面积
+    //   - ESC 退出；按 s 保存快照到 /tmp/dbg_N_{frame,mask,res}.jpg
+    //   - 调试模式下帧率会低一些（VNC 桌面占 CPU），正常
+    if (debugMode)
+    {
+        if (std::getenv("DISPLAY") == nullptr)
+        {
+            std::cout << "当前没有 DISPLAY（SSH 里 imshow 用不了）；请在 VNC 桌面的终端里运行" << std::endl;
+            return -1;
+        }
+
+        namedWindow("0_ctrl", WINDOW_NORMAL);
+        resizeWindow("0_ctrl", 320, 220);
+        int sMin = 80, vMin = 150, hMax = 25, aspectX10 = 20, minArea = 30;
+        createTrackbar("S_min", "0_ctrl", &sMin, 255);
+        createTrackbar("V_min", "0_ctrl", &vMin, 255);
+        createTrackbar("H_red_max", "0_ctrl", &hMax, 60);
+        createTrackbar("Aspect_x10", "0_ctrl", &aspectX10, 60);
+        createTrackbar("Area_min", "0_ctrl", &minArea, 500);
+
+        namedWindow("1_src", WINDOW_NORMAL);
+        namedWindow("2_mask", WINDOW_NORMAL);
+        namedWindow("3_result", WINDOW_NORMAL);
+        resizeWindow("1_src", 480, 360);
+        resizeWindow("2_mask", 480, 360);
+        resizeWindow("3_result", 480, 360);
+
+        std::cout << "调试模式：ESC 退出；按 s 存快照；拖 0_ctrl 滑块调阈值" << std::endl;
+
+        auto prevT = std::chrono::steady_clock::now();
+        int snapId = 0;
+        while (true)
+        {
+            Mat frame;
+            cap >> frame;
+            if (frame.empty())
+            {
+                std::cout << "读到空帧" << std::endl;
+                break;
+            }
+
+            // 解码（阈值来自滑块）
+            Mat hsv;
+            cvtColor(frame, hsv, COLOR_BGR2HSV);
+            Mat m1, m2, m;
+            inRange(hsv, Scalar(0, sMin, vMin), Scalar(hMax, 255, 255), m1);
+            inRange(hsv, Scalar(170, sMin, vMin), Scalar(179, 255, 255), m2);
+            m = m1 | m2;
+
+            std::vector<std::vector<Point>> contours;
+            std::vector<Vec4i> hierarchy;
+            findContours(m, contours, hierarchy, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+
+            Mat res = frame.clone();
+            std::vector<LightBar> bars = filterLightBars(contours, res, aspectX10 / 10.0f, minArea);
+
+            int bestI = -1, bestJ = -1;
+            bool found = findArmorPair(bars, bestI, bestJ);
+            Point2f center(-1, -1);
+            if (found)
+            {
+                center = drawArmor(res, bars[bestI], bars[bestJ]);
+            }
+
+            // 实时帧率 + 状态文字
+            auto nowT = std::chrono::steady_clock::now();
+            double dtMs = std::chrono::duration<double, std::milli>(nowT - prevT).count();
+            prevT = nowT;
+            int fps = (dtMs > 0) ? (int)(1000.0 / dtMs + 0.5) : 0;
+
+            std::string msg = "fps " + std::to_string(fps)
+                            + "  bars " + std::to_string((int)bars.size());
+            if (found)
+            {
+                msg += "  armor (" + std::to_string((int)center.x) + "," + std::to_string((int)center.y) + ")";
+            }
+            else
+            {
+                msg += "  armor NO";
+            }
+            putText(res, msg, Point(8, 24), FONT_HERSHEY_SIMPLEX, 0.6, Scalar(0, 255, 255), 2);
+
+            imshow("1_src", frame);
+            imshow("2_mask", m);
+            imshow("3_result", res);
+
+            int key = waitKey(1);
+            if (key == 27) // ESC
+            {
+                break;
+            }
+            if (key == 's' || key == 'S')
+            {
+                std::string tag = "dbg_" + std::to_string(snapId++);
+                imwrite("/tmp/" + tag + "_frame.jpg", frame);
+                imwrite("/tmp/" + tag + "_mask.jpg", m);
+                imwrite("/tmp/" + tag + "_res.jpg", res);
+                std::cout << "已保存 /tmp/" << tag << "_{frame,mask,res}.jpg" << std::endl;
+            }
+        }
+        destroyAllWindows();
+        return 0;
+    }
+    // ===================== [新增] 调试模式结束 =====================
+
     // [改动] 形态学已注释（见循环里），kernel 暂时不用；要恢复形态学时再用
     Mat kernel = getStructuringElement(MORPH_ELLIPSE, Size(5, 5));
 
@@ -145,103 +365,21 @@ int main()
         auto p4 = std::chrono::steady_clock::now();
         Mat result = src.clone();
 
-        // [新增] 第 1 步：从所有轮廓里筛出“灯条候选”
-        std::vector<LightBar> bars;
-        for (size_t j = 0; j < contours.size(); ++j)
-        {
-            double area = contourArea(contours[j]);
-            if (area < BAR_MIN_AREA || area > BAR_MAX_AREA)
-            {
-                continue;
-            }
+        // [改动] 第 1 步：筛灯条（逻辑抽成 filterLightBars，阈值用顶部常量）
+        std::vector<LightBar> bars = filterLightBars(contours, result, BAR_MIN_ASPECT, BAR_MIN_AREA);
 
-            RotatedRect rr = minAreaRect(contours[j]);
-            float len = std::max(rr.size.width, rr.size.height);
-            float wid = std::min(rr.size.width, rr.size.height);
-            if (wid < 1.0f)
-            {
-                continue; // 防止除 0
-            }
-            float aspect = len / wid;
-            float tilt = barTilt(rr);
-            if (aspect < BAR_MIN_ASPECT || tilt > BAR_MAX_TILT)
-            {
-                continue; // 不够细长 / 不够竖直
-            }
-
-            LightBar b;
-            b.rect = rr;
-            b.bbox = boundingRect(contours[j]);
-            b.center = rr.center;
-            b.length = len;
-            b.width = wid;
-            b.tilt = tilt;
-            b.area = area;
-            bars.push_back(b);
-
-            rectangle(result, b.bbox, Scalar(255, 0, 0), 1); // 蓝框：灯条候选
-        }
-
-        // [新增] 第 2 步：两两配对，找得分最高（最像装甲板）的一对灯条
+        // [改动] 第 2 步：配对（逻辑抽成 findArmorPair）
         int bestI = -1, bestJ = -1;
-        double bestScore = 1e9;
-        for (size_t i = 0; i < bars.size(); ++i)
+        bool found = findArmorPair(bars, bestI, bestJ);
+
+        // [改动] 第 3 步：画装甲板（逻辑抽成 drawArmor）
+        if (found)
         {
-            for (size_t j = i + 1; j < bars.size(); ++j)
-            {
-                const LightBar &L = bars[i];
-                const LightBar &R = bars[j];
-                if (L.center.x > R.center.x)
-                {
-                    continue; // 保证 L 在左、R 在右
-                }
-
-                float lenMin = std::min(L.length, R.length);
-                float lenMax = std::max(L.length, R.length);
-                float lenAvg = 0.5f * (L.length + R.length);
-                float dy = std::fabs(L.center.y - R.center.y);
-                float gap = R.center.x - L.center.x;
-
-                if (lenMin / lenMax < PAIR_MIN_LEN_RATIO) continue;            // 高度不搭
-                if (std::fabs(L.tilt - R.tilt) > PAIR_MAX_TILT_DIFF) continue; // 倾斜不搭
-                if (dy > PAIR_MAX_DY_RATIO * lenAvg) continue;                 // 上下错位太多
-                if (gap < PAIR_MIN_GAP_RATIO * lenAvg) continue;               // 太近
-                if (gap > PAIR_MAX_GAP_RATIO * lenAvg) continue;               // 太远
-
-                // 打分：角度差、长度差、上下错位，越小越好
-                double score = std::fabs(L.tilt - R.tilt) / PAIR_MAX_TILT_DIFF
-                             + (1.0 - lenMin / lenMax) / (1.0 - PAIR_MIN_LEN_RATIO)
-                             + dy / (PAIR_MAX_DY_RATIO * lenAvg);
-                if (score < bestScore)
-                {
-                    bestScore = score;
-                    bestI = (int)i;
-                    bestJ = (int)j;
-                }
-            }
-        }
-
-        // [新增] 第 3 步：找到一对 → 画装甲板框和中心（后面发给电控的就是这个中心）
-        bool found = false; // [改动] 原来用 int valid 表示有轮廓；现在表示是否配到装甲板
-        if (bestI >= 0)
-        {
-            found = true;
-            const LightBar &L = bars[bestI];
-            const LightBar &R = bars[bestJ];
-
-            Rect armorBox = L.bbox | R.bbox; // 两个灯条外框合并 = 装甲板外框
-            Point2f armorCenter(armorBox.x + armorBox.width / 2.0f,
-                                armorBox.y + armorBox.height / 2.0f);
-
-            rectangle(result, armorBox, Scalar(0, 255, 0), 2);     // 绿框：装甲板
-            circle(result, L.center, 3, Scalar(0, 255, 255), -1);  // 黄点：灯条中心
-            circle(result, R.center, 3, Scalar(0, 255, 255), -1);
-            line(result, L.center, R.center, Scalar(0, 255, 0), 1);
-            circle(result, armorCenter, 4, Scalar(0, 0, 255), -1); // 红点：装甲板中心
+            drawArmor(result, bars[bestI], bars[bestJ]);
         }
         if (found) ++hitCount; // [新增]
 
-        // [新增·调试] 每帧在这里累加一次，p5 放在画框循环之后
+        // [新增·调试] 每帧在这里累加一次，p5 放在画框之后
         auto p5 = std::chrono::steady_clock::now();
         d_cvt += dur(p0, p1);
         d_inr += dur(p1, p2);
@@ -303,7 +441,6 @@ int main()
         std::cout << "装甲板命中 " << hitCount << "/" << procCount << " 帧\n"; // [新增]
     }
 
-    // 如需实时看画面（VNC 桌面）：循环内加
-    //   imshow("result", result); waitKey(1);
+    // 如需实时看画面（VNC 桌面）：./build/auto_aim --debug
     return 0;
 }
