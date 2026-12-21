@@ -2,8 +2,48 @@
 #include <opencv2/opencv.hpp>
 #include <chrono>
 #include <string>
+#include <cmath>     // [新增] atan2 / fabs
+#include <algorithm> // [新增] std::min / std::max
 
 using namespace cv;
+
+// ===================== [新增] 灯条筛选 + 配对（本次改动） =====================
+// 一条灯条候选：由轮廓的最小外接旋转矩形得到
+struct LightBar
+{
+    RotatedRect rect; // 最小外接旋转矩形
+    Rect bbox;        // 正外接框（画图/合并用）
+    Point2f center;   // 中心
+    float length;     // 长边（灯条长度方向）
+    float width;      // 短边（灯条宽度方向）
+    float tilt;       // 长边偏离竖直方向的角度（度，0 = 完全竖直）
+    double area;      // 轮廓面积
+};
+
+// [新增] 求旋转矩形“长边”与竖直方向的夹角（0~90 度）。
+// 不用 RotatedRect::angle，因为它在不同 OpenCV 版本里的取值范围改过，用顶点算更稳。
+static float barTilt(const RotatedRect &r)
+{
+    Point2f p[4];
+    r.points(p);
+    Point2f e1 = p[1] - p[0];
+    Point2f e2 = p[2] - p[1];
+    Point2f axis = (e1.dot(e1) >= e2.dot(e2)) ? e1 : e2; // 较长的那条边 = 灯条长轴
+    return (float)(std::atan2(std::fabs(axis.x), std::fabs(axis.y)) * 180.0 / CV_PI);
+}
+
+// [新增] 可调参数：先给一组初值，后面按实测调
+const double BAR_MIN_AREA   = 30;    // 灯条最小面积（像素²）
+const double BAR_MAX_AREA   = 20000; // 灯条最大面积
+const float  BAR_MIN_ASPECT = 2.0f;  // 长/短 >= 2 才算细长灯条
+const float  BAR_MAX_TILT   = 25.0f; // 长边偏离竖直 <= 25°
+// 配对条件（两条灯条 -> 一块装甲板）
+const float  PAIR_MIN_LEN_RATIO = 0.5f;  // 短的/长的 >= 0.5（高度不能差太多）
+const float  PAIR_MAX_TILT_DIFF = 15.0f; // 两条倾角差 <= 15°
+const float  PAIR_MAX_DY_RATIO  = 0.5f;  // 中心高度差 <= 0.5×平均灯条长
+const float  PAIR_MIN_GAP_RATIO = 1.0f;  // 水平间距 >= 1.0×平均灯条长
+const float  PAIR_MAX_GAP_RATIO = 8.0f;  // 水平间距 <= 8.0×平均灯条长
+// ============================================================================
 
 int main()
 {
@@ -43,11 +83,13 @@ int main()
         cap >> src;
     }
     std::cout << "预热完成" << std::endl;
-    Mat kernel = getStructuringElement(MORPH_ELLIPSE, Size(5, 5)); // 放前面避免重复建帧
+    // [改动] 形态学已注释（见循环里），kernel 暂时不用；要恢复形态学时再用
+    Mat kernel = getStructuringElement(MORPH_ELLIPSE, Size(5, 5));
 
     const int N = 100;
     int savedHit = 0;
     int savedMiss = 0;            // 区分是否识别成功
+    int hitCount = 0;             // [新增] 命中装甲板的帧数（打印成功率用）
     double capMs = 0, procMs = 0; // 区分摄像头和程序处理速度
     const int MAX_SAVE = 5;
     auto t0 = std::chrono::steady_clock::now();
@@ -85,8 +127,13 @@ int main()
 
         // 形态学去噪
         auto p2 = std::chrono::steady_clock::now();
-        morphologyEx(mask, mask, MORPH_OPEN, kernel);
-        morphologyEx(mask, mask, MORPH_CLOSE, kernel);
+        // [改动·性能] 原来这里有两行 5x5 形态学：
+        //     morphologyEx(mask, mask, MORPH_OPEN, kernel);
+        //     morphologyEx(mask, mask, MORPH_CLOSE, kernel);
+        // 实测它们占 57 ms / 85 ms（Pi 3B 上两次 5x5 太慢），注释掉后处理 ~30 ms -> ~28 fps。
+        // 去掉后 mask 有少量噪点/断口，靠下面的灯条筛选（面积/长宽比/倾角）过滤。
+        // 若之后发现噪点太多，可以只恢复一次轻量的：
+        //   morphologyEx(mask, mask, MORPH_CLOSE, getStructuringElement(MORPH_RECT, Size(3, 3)));
 
         // 找轮廓
         auto p3 = std::chrono::steady_clock::now();
@@ -97,22 +144,102 @@ int main()
         // 画出轮廓
         auto p4 = std::chrono::steady_clock::now();
         Mat result = src.clone();
-        int valid = 0;
-        for (size_t j = 0; j < contours.size(); ++j) // 记得 i 改 j 冲突
+
+        // [新增] 第 1 步：从所有轮廓里筛出“灯条候选”
+        std::vector<LightBar> bars;
+        for (size_t j = 0; j < contours.size(); ++j)
         {
-            // [纠错] 你原来把 auto p5 = ... 和下面 5 行 d_xxx += dur(...) 写在这个 for 循环里面。
-            //        那样子只有 area>=100 的轮廓才会累加，而且一帧有几个轮廓就累加几次，
-            //        阶段平均数是错的。现在统一挪到循环外，每帧只累加一次。
             double area = contourArea(contours[j]);
-            if (area < 100)
+            if (area < BAR_MIN_AREA || area > BAR_MAX_AREA)
             {
-                continue; // 噪点继续
+                continue;
             }
-            drawContours(result, contours, (int)j, Scalar(0, 255, 0), 2);
-            Rect r = boundingRect(contours[j]);
-            rectangle(result, r, Scalar(255, 0, 0), 2);
-            ++valid;
-        } // 读帧+处理循环结束
+
+            RotatedRect rr = minAreaRect(contours[j]);
+            float len = std::max(rr.size.width, rr.size.height);
+            float wid = std::min(rr.size.width, rr.size.height);
+            if (wid < 1.0f)
+            {
+                continue; // 防止除 0
+            }
+            float aspect = len / wid;
+            float tilt = barTilt(rr);
+            if (aspect < BAR_MIN_ASPECT || tilt > BAR_MAX_TILT)
+            {
+                continue; // 不够细长 / 不够竖直
+            }
+
+            LightBar b;
+            b.rect = rr;
+            b.bbox = boundingRect(contours[j]);
+            b.center = rr.center;
+            b.length = len;
+            b.width = wid;
+            b.tilt = tilt;
+            b.area = area;
+            bars.push_back(b);
+
+            rectangle(result, b.bbox, Scalar(255, 0, 0), 1); // 蓝框：灯条候选
+        }
+
+        // [新增] 第 2 步：两两配对，找得分最高（最像装甲板）的一对灯条
+        int bestI = -1, bestJ = -1;
+        double bestScore = 1e9;
+        for (size_t i = 0; i < bars.size(); ++i)
+        {
+            for (size_t j = i + 1; j < bars.size(); ++j)
+            {
+                const LightBar &L = bars[i];
+                const LightBar &R = bars[j];
+                if (L.center.x > R.center.x)
+                {
+                    continue; // 保证 L 在左、R 在右
+                }
+
+                float lenMin = std::min(L.length, R.length);
+                float lenMax = std::max(L.length, R.length);
+                float lenAvg = 0.5f * (L.length + R.length);
+                float dy = std::fabs(L.center.y - R.center.y);
+                float gap = R.center.x - L.center.x;
+
+                if (lenMin / lenMax < PAIR_MIN_LEN_RATIO) continue;            // 高度不搭
+                if (std::fabs(L.tilt - R.tilt) > PAIR_MAX_TILT_DIFF) continue; // 倾斜不搭
+                if (dy > PAIR_MAX_DY_RATIO * lenAvg) continue;                 // 上下错位太多
+                if (gap < PAIR_MIN_GAP_RATIO * lenAvg) continue;               // 太近
+                if (gap > PAIR_MAX_GAP_RATIO * lenAvg) continue;               // 太远
+
+                // 打分：角度差、长度差、上下错位，越小越好
+                double score = std::fabs(L.tilt - R.tilt) / PAIR_MAX_TILT_DIFF
+                             + (1.0 - lenMin / lenMax) / (1.0 - PAIR_MIN_LEN_RATIO)
+                             + dy / (PAIR_MAX_DY_RATIO * lenAvg);
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestI = (int)i;
+                    bestJ = (int)j;
+                }
+            }
+        }
+
+        // [新增] 第 3 步：找到一对 → 画装甲板框和中心（后面发给电控的就是这个中心）
+        bool found = false; // [改动] 原来用 int valid 表示有轮廓；现在表示是否配到装甲板
+        if (bestI >= 0)
+        {
+            found = true;
+            const LightBar &L = bars[bestI];
+            const LightBar &R = bars[bestJ];
+
+            Rect armorBox = L.bbox | R.bbox; // 两个灯条外框合并 = 装甲板外框
+            Point2f armorCenter(armorBox.x + armorBox.width / 2.0f,
+                                armorBox.y + armorBox.height / 2.0f);
+
+            rectangle(result, armorBox, Scalar(0, 255, 0), 2);     // 绿框：装甲板
+            circle(result, L.center, 3, Scalar(0, 255, 255), -1);  // 黄点：灯条中心
+            circle(result, R.center, 3, Scalar(0, 255, 255), -1);
+            line(result, L.center, R.center, Scalar(0, 255, 0), 1);
+            circle(result, armorCenter, 4, Scalar(0, 0, 255), -1); // 红点：装甲板中心
+        }
+        if (found) ++hitCount; // [新增]
 
         // [新增·调试] 每帧在这里累加一次，p5 放在画框循环之后
         auto p5 = std::chrono::steady_clock::now();
@@ -129,7 +256,7 @@ int main()
         ++procCount; // 记录实际处理的帧数
 
         // 命中/未命中分开存图
-        if (valid > 0)
+        if (found) // [改动] 原来是 if (valid > 0)
         {
             if (savedHit < MAX_SAVE)
             {
@@ -173,6 +300,7 @@ int main()
         std::cout << "等帧平均 " << capMs / procCount << " ms\n";
         std::cout << "处理平均 " << procMs / procCount << " ms -> 处理上限 "
                   << 1000.0 * procCount / procMs << " fps\n";
+        std::cout << "装甲板命中 " << hitCount << "/" << procCount << " 帧\n"; // [新增]
     }
 
     // 如需实时看画面（VNC 桌面）：循环内加
