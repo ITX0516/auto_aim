@@ -11,15 +11,34 @@ using namespace cv;
 
 int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 int main()）
 {
-    // [新增] 命令行参数：--debug 进入 VNC 桌面实时调试模式
+    // [新增] 命令行参数：--debug 进入 VNC 桌面实时调试模式；--color red|blue 指定识别颜色（默认红）
     bool debugMode = false;
+    ColorMode colorMode = ColorMode::RED;
     for (int k = 1; k < argc; ++k)
     {
-        if (std::string(argv[k]) == "--debug")
+        std::string arg = argv[k];
+        if (arg == "--debug")
         {
             debugMode = true;
         }
+        else if (arg == "--color" && k + 1 < argc)
+        {
+            std::string v = argv[++k];
+            if (v == "red")
+                colorMode = ColorMode::RED;
+            else if (v == "blue")
+                colorMode = ColorMode::BLUE;
+            else
+            {
+                std::cout << "未知颜色: " << v << "（可选 red / blue）" << std::endl;
+                return -1;
+            }
+        }
     }
+    // 当前颜色对应的 H 上限（滑块 H_max 的默认值）：红 25，蓝 130
+    auto defaultHMax = [](ColorMode m)
+    { return m == ColorMode::RED ? RED_H_LOW_MAX : BLUE_H_MAX; };
+    std::cout << "识别颜色: " << (colorMode == ColorMode::RED ? "红 (red)" : "蓝 (blue)") << std::endl;
 
     // 调用摄像头
     VideoCapture cap;
@@ -61,8 +80,9 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
     // ===================== [新增] 调试模式（VNC 桌面） =====================
     // 用法：在 VNC 桌面里打开终端，cd ~/auto_aim && ./build/auto_aim --debug
     //   - 摄像头持续取帧，实时显示 1_src / 2_mask / 3_result 三个窗口
-    //   - 0_ctrl 窗口里的滑块实时调：S下限、V下限、红H上限、长宽比×10、最小面积
+    //   - 0_ctrl 窗口里的滑块实时调：S下限、V下限、H上限、长宽比×10、最小面积
     //   - ESC 退出；按 s 保存快照到 /tmp/dbg_N_{frame,mask,res}.jpg
+    //   - 按 r 切红色、按 b 切蓝色（随时可切，同一帧只识别一种颜色）
     //   - 调试模式下帧率会低一些（VNC 桌面占 CPU），正常
     if (debugMode)
     {
@@ -74,10 +94,10 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
 
         namedWindow("0_ctrl", WINDOW_NORMAL);
         resizeWindow("0_ctrl", 320, 220);
-        int sMin = 80, vMin = 150, hMax = 25, aspectX10 = 20, minArea = 30;
+        int sMin = HSV_S_MIN, vMin = HSV_V_MIN, hMax = defaultHMax(colorMode), aspectX10 = 20, minArea = 30;
         createTrackbar("S_min", "0_ctrl", &sMin, 255);
         createTrackbar("V_min", "0_ctrl", &vMin, 255);
-        createTrackbar("H_red_max", "0_ctrl", &hMax, 60);
+        createTrackbar("H_max", "0_ctrl", &hMax, 179);
         createTrackbar("Aspect_x10", "0_ctrl", &aspectX10, 60);
         createTrackbar("Area_min", "0_ctrl", &minArea, 500);
 
@@ -88,7 +108,7 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
         resizeWindow("2_mask", 480, 360);
         resizeWindow("3_result", 480, 360);
 
-        std::cout << "调试模式：ESC 退出；按 s 存快照；拖 0_ctrl 滑块调阈值" << std::endl;
+        std::cout << "调试模式：ESC 退出；按 s 存快照；按 r/b 切换红/蓝；拖 0_ctrl 滑块调阈值" << std::endl;
 
         auto prevT = std::chrono::steady_clock::now();
         int snapId = 0;
@@ -102,13 +122,10 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
                 break;
             }
 
-            // 解码（阈值来自滑块）
+            // 解码（阈值来自滑块；只按当前颜色生成一种 mask）
             Mat hsv;
             cvtColor(frame, hsv, COLOR_BGR2HSV);
-            Mat m1, m2, m;
-            inRange(hsv, Scalar(0, sMin, vMin), Scalar(hMax, 255, 255), m1);
-            inRange(hsv, Scalar(170, sMin, vMin), Scalar(179, 255, 255), m2);
-            m = m1 | m2;
+            Mat m = buildColorMask(hsv, colorMode, sMin, vMin, hMax);
 
             std::vector<std::vector<Point>> contours;
             std::vector<Vec4i> hierarchy;
@@ -131,7 +148,8 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
             prevT = nowT;
             int fps = (dtMs > 0) ? (int)(1000.0 / dtMs + 0.5) : 0;
 
-            std::string msg = "fps " + std::to_string(fps)
+            std::string msg = std::string(colorMode == ColorMode::RED ? "RED" : "BLUE")
+                            + "  fps " + std::to_string(fps)
                             + "  bars " + std::to_string((int)bars.size());
             if (found)
             {
@@ -197,6 +215,21 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
                 imwrite("/tmp/" + tag + "_res.jpg", res);
                 std::cout << "已保存 /tmp/" << tag << "_{frame,mask,res}.jpg" << std::endl;
             }
+            // [新增·红蓝切换] 随时切换识别颜色：同一帧只按一种颜色生成 mask，不会同时识别红蓝
+            if (key == 'r' || key == 'R')
+            {
+                colorMode = ColorMode::RED;
+                hMax = RED_H_LOW_MAX;
+                setTrackbarPos("H_max", "0_ctrl", hMax); // 滑块也回到红色默认值
+                std::cout << "切换为红色" << std::endl;
+            }
+            if (key == 'b' || key == 'B')
+            {
+                colorMode = ColorMode::BLUE;
+                hMax = BLUE_H_MAX;
+                setTrackbarPos("H_max", "0_ctrl", hMax); // 滑块也回到蓝色默认值
+                std::cout << "切换为蓝色" << std::endl;
+            }
         }
         destroyAllWindows();
         return 0;
@@ -238,12 +271,9 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
         Mat hsv;
         cvtColor(src, hsv, COLOR_BGR2HSV);
 
-        // hsv阈值处理
+        // hsv阈值处理（只按当前颜色生成一种 mask，红蓝互斥）
         auto p1 = std::chrono::steady_clock::now();
-        Mat mask, mask1, mask2;
-        inRange(hsv, Scalar(0, 80, 150), Scalar(25, 255, 255), mask1);
-        inRange(hsv, Scalar(170, 80, 150), Scalar(179, 255, 255), mask2);
-        mask = mask1 | mask2;
+        Mat mask = buildColorMask(hsv, colorMode, HSV_S_MIN, HSV_V_MIN, defaultHMax(colorMode));
 
         // 形态学去噪
         auto p2 = std::chrono::steady_clock::now();

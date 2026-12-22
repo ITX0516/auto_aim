@@ -18,6 +18,26 @@ static float barTilt(const RotatedRect &r)
     return (float)(std::atan2(std::fabs(axis.x), std::fabs(axis.y)) * 180.0 / CV_PI);
 }
 
+// [新增·红蓝切换] 按当前颜色生成 HSV 掩膜：只生成一种颜色 -> 天然红蓝互斥
+Mat buildColorMask(const Mat &hsv, ColorMode mode, int sMin, int vMin, int hMax)
+{
+    Mat mask;
+    if (mode == ColorMode::RED)
+    {
+        // 红色在 HSV 色环上跨 0 度：H 0~hMax 和 170~179 两段，按位或合并
+        Mat m1, m2;
+        inRange(hsv, Scalar(0, sMin, vMin), Scalar(hMax, 255, 255), m1);
+        inRange(hsv, Scalar(RED_H_HIGH_MIN, sMin, vMin), Scalar(179, 255, 255), m2);
+        mask = m1 | m2;
+    }
+    else
+    {
+        // 蓝色不跨 0 度，一段就够（blue_armor.jpg 实测 H 103~125）
+        inRange(hsv, Scalar(BLUE_H_MIN, sMin, vMin), Scalar(hMax, 255, 255), mask);
+    }
+    return mask;
+}
+
 // [改动] 从基准模式的循环里抽出来的函数：从轮廓里筛出灯条候选并画蓝框。
 // minAspect / minArea 做成参数，调试模式里可以用滑块实时改。
 std::vector<LightBar> filterLightBars(const std::vector<std::vector<Point>> &contours,

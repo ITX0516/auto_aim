@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "params.hpp"
+
 // 一条灯条候选：由轮廓的最小外接旋转矩形得到
 struct LightBar
 {
@@ -15,6 +17,11 @@ struct LightBar
     float tilt;           // 长边偏离竖直方向的角度（度，0 = 完全竖直）
     double area;          // 轮廓面积
 };
+
+// 按当前颜色生成 HSV 掩膜（红蓝互斥，只生成一种）：
+//   红 = H[0, hMax] ∪ H[RED_H_HIGH_MIN, 179]；蓝 = H[BLUE_H_MIN, hMax]
+// sMin / vMin = 饱和度 / 亮度下限；hMax = H 上限（红默认 RED_H_LOW_MAX，蓝默认 BLUE_H_MAX）
+cv::Mat buildColorMask(const cv::Mat &hsv, ColorMode mode, int sMin, int vMin, int hMax);
 
 // 从轮廓里筛出灯条候选并画蓝框（minAspect / minArea 由调用方给，调试模式用滑块值）
 std::vector<LightBar> filterLightBars(const std::vector<std::vector<cv::Point>> &contours,
