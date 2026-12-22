@@ -82,6 +82,8 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
     //   - 摄像头持续取帧，实时显示 1_src / 2_mask / 3_result 三个窗口
     //   - 0_ctrl 窗口里的滑块实时调：S下限、V下限、H上限、长宽比×10、最小面积
     //   - ESC 退出；按 s 保存快照到 /tmp/dbg_N_{frame,mask,res}.jpg
+    //   - 识别到装甲板会自动存图到 /tmp/auto_N_{frame,mask,res}.jpg：
+    //     命中第 1 帧存一张，持续命中每 15 帧存一张；丢失后重置，下次命中重新存第一帧
     //   - 按 r 切红色、按 b 切蓝色（随时可切，同一帧只识别一种颜色）
     //   - 调试模式下帧率会低一些（VNC 桌面占 CPU），正常
     if (debugMode)
@@ -108,10 +110,15 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
         resizeWindow("2_mask", 480, 360);
         resizeWindow("3_result", 480, 360);
 
-        std::cout << "调试模式：ESC 退出；按 s 存快照；按 r/b 切换红/蓝；拖 0_ctrl 滑块调阈值" << std::endl;
+        std::cout << "调试模式：ESC 退出；按 s 存快照；按 r/b 切换红/蓝；拖 0_ctrl 滑块调阈值；识别到装甲板自动存图 /tmp/auto_N_*" << std::endl;
 
         auto prevT = std::chrono::steady_clock::now();
         int snapId = 0;
+        // [新增·自动保存] 识别到装甲板时自动存图的状态：
+        //   autoCountdown == 0 表示下一帧命中就存（第一帧），存完置 15，之后每 15 帧存一次；
+        //   丢失（没命中）时清 0 -> 下次命中重新从“第一帧”开始存
+        int autoId = 0;
+        int autoCountdown = 0;
         while (true)
         {
             Mat frame;
@@ -198,6 +205,28 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
                 putText(res, why, Point(8, 48), FONT_HERSHEY_SIMPLEX, 0.55, Scalar(0, 128, 255), 2);
             }
 
+            // [新增·自动保存] 命中第 1 帧存一张；持续命中每隔 15 帧存一张；丢失后重置，下次命中重新存第一帧
+            if (found)
+            {
+                if (autoCountdown > 0)
+                {
+                    --autoCountdown;
+                }
+                if (autoCountdown == 0)
+                {
+                    std::string tag = "auto_" + std::to_string(autoId++);
+                    imwrite("/tmp/" + tag + "_frame.jpg", frame);
+                    imwrite("/tmp/" + tag + "_mask.jpg", m);
+                    imwrite("/tmp/" + tag + "_res.jpg", res);
+                    std::cout << "自动保存 /tmp/" << tag << "_{frame,mask,res}.jpg" << std::endl;
+                    autoCountdown = 15; // 下一个 15 帧后再存
+                }
+            }
+            else
+            {
+                autoCountdown = 0; // 丢失：下次识别到装甲板立即保存为第一帧
+            }
+
             imshow("1_src", frame);
             imshow("2_mask", m);
             imshow("3_result", res);
@@ -221,6 +250,7 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
                 colorMode = ColorMode::RED;
                 hMax = RED_H_LOW_MAX;
                 setTrackbarPos("H_max", "0_ctrl", hMax); // 滑块也回到红色默认值
+                autoCountdown = 0;                       // 换颜色后重新开始自动保存
                 std::cout << "切换为红色" << std::endl;
             }
             if (key == 'b' || key == 'B')
@@ -228,6 +258,7 @@ int main(int argc, char **argv) // [改动] 加了命令行参数（原来是 in
                 colorMode = ColorMode::BLUE;
                 hMax = BLUE_H_MAX;
                 setTrackbarPos("H_max", "0_ctrl", hMax); // 滑块也回到蓝色默认值
+                autoCountdown = 0;                       // 换颜色后重新开始自动保存
                 std::cout << "切换为蓝色" << std::endl;
             }
         }
