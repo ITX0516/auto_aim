@@ -1,169 +1,208 @@
 #include "detector.hpp"
-#include "params.hpp"
 
-#include <algorithm> // std::min / std::max
-#include <cmath>     // atan2 / fabs
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 using namespace cv;
 
-// [新增] 求旋转矩形“长边”与竖直方向的夹角（0~90 度）。
-// 不用 RotatedRect::angle，因为它在不同 OpenCV 版本里的取值范围改过，用顶点算更稳。
-static float barTilt(const RotatedRect &r)
+static float barTilt(const RotatedRect &rect)
 {
-    Point2f p[4];
-    r.points(p);
-    Point2f e1 = p[1] - p[0];
-    Point2f e2 = p[2] - p[1];
-    Point2f axis = (e1.dot(e1) >= e2.dot(e2)) ? e1 : e2; // 较长的那条边 = 灯条长轴
-    return (float)(std::atan2(std::fabs(axis.x), std::fabs(axis.y)) * 180.0 / CV_PI);
+    Point2f corners[4];
+    rect.points(corners);
+    const Point2f edgeA = corners[1] - corners[0];
+    const Point2f edgeB = corners[2] - corners[1];
+    Point2f axis = edgeA.dot(edgeA) >= edgeB.dot(edgeB) ? edgeA : edgeB;
+    // 长轴统一指向下方，左右倾才有不同符号。
+    if (axis.y < 0) axis = -axis;
+    return static_cast<float>(std::atan2(axis.x, axis.y) * 180.0 / CV_PI);
 }
 
-// [新增·红蓝切换] 按当前颜色生成 HSV 掩膜：只生成一种颜色 -> 天然红蓝互斥
-Mat buildColorMask(const Mat &hsv, ColorMode mode, int sMin, int vMin, int hMax)
+static double localContrast(const Mat &target, const std::vector<Point> &contour,
+                            int margin)
 {
-    Mat mask;
-    if (mode == ColorMode::RED)
-    {
-        // 红色在 HSV 色环上跨 0 度：H 0~hMax 和 170~179 两段，按位或合并
-        Mat m1, m2;
-        inRange(hsv, Scalar(0, sMin, vMin), Scalar(hMax, 255, 255), m1);
-        inRange(hsv, Scalar(RED_H_HIGH_MIN, sMin, vMin), Scalar(179, 255, 255), m2);
-        mask = m1 | m2;
-    }
+    const Rect bounds(0, 0, target.cols, target.rows);
+    const Rect box = boundingRect(contour);
+    const Rect outer = Rect(box.x - margin, box.y - margin,
+                            box.width + 2 * margin, box.height + 2 * margin) & bounds;
+    if (outer.empty())
+        return 0.0;
+
+    Mat inside = Mat::zeros(outer.size(), CV_8UC1);
+    std::vector<Point> shifted;
+    shifted.reserve(contour.size());
+    for (const Point &point : contour)
+        shifted.emplace_back(point.x - outer.x, point.y - outer.y);
+    const std::vector<std::vector<Point>> localContours{shifted};
+    drawContours(inside, localContours, 0, Scalar(255), FILLED);
+
+    Mat ring(outer.size(), CV_8UC1, Scalar(255));
+    ring.setTo(0, inside);
+    if (countNonZero(ring) == 0)
+        return 0.0;
+
+    const Mat patch = target(outer);
+    return mean(patch, inside)[0] - mean(patch, ring)[0];
+}
+
+// LED 灯芯会偏白；蓝灯常有 B≈G，不能要求 B 明显高于 G。
+static Mat makeMasks(const Mat &bgr, ColorMode mode, const DetectionParams &params,
+                     Mat &channelMask, Mat &colorMask)
+{
+    std::vector<Mat> channels;  // split 按输入通道数分配，BGRA 的第 4 通道不参与检测。
+    split(bgr, channels);
+    const bool red = mode == ColorMode::RED;
+    const Mat &target = channels[red ? 2 : 0];
+    const Mat &opposite = channels[red ? 0 : 2];
+    compare(target, params.minTargetBrightness, channelMask, CMP_GE);
+    Mat diff, greenLimit, hueMask;
+    subtract(target, opposite, diff);
+    compare(diff, params.minColorDifference, colorMask, CMP_GT);
+    // 红灯的 G 接近 B，橙色背景的 G 则明显高于 B。蓝灯允许轻微偏青。
+    if (red)
+        addWeighted(target, 0.30, opposite, 0.70, 3, greenLimit);
     else
-    {
-        // 蓝色不跨 0 度，一段就够（blue_armor.jpg 实测 H 103~125）
-        inRange(hsv, Scalar(BLUE_H_MIN, sMin, vMin), Scalar(hMax, 255, 255), mask);
-    }
-    return mask;
+        add(target, Scalar(6), greenLimit);
+    compare(channels[1], greenLimit, hueMask, CMP_LE);
+    bitwise_and(channelMask, colorMask, colorMask);
+    bitwise_and(hueMask, colorMask, colorMask);
+    return target;
 }
 
-// [改动] 从基准模式的循环里抽出来的函数：从轮廓里筛出灯条候选并画蓝框。
-// minAspect / minArea 做成参数，调试模式里可以用滑块实时改。
-std::vector<LightBar> filterLightBars(const std::vector<std::vector<Point>> &contours,
-                                             Mat &result, float minAspect, double minArea)
+static std::vector<LightBar> filterBars(const std::vector<std::vector<Point>> &contours,
+                                        const Mat &target,
+                                        const DetectionParams &params)
 {
     std::vector<LightBar> bars;
-    for (size_t j = 0; j < contours.size(); ++j)
-    {
-        double area = contourArea(contours[j]);
-        if (area < minArea || area > BAR_MAX_AREA)
-        {
-            continue;
-        }
-        RotatedRect rr = minAreaRect(contours[j]);
-        float len = std::max(rr.size.width, rr.size.height);
-        float wid = std::min(rr.size.width, rr.size.height);
-        if (wid < 1.0f)
-        {
-            continue; // 防止除 0
-        }
-        float aspect = len / wid;
-        float tilt = barTilt(rr);
-        if (aspect < minAspect || tilt > BAR_MAX_TILT)
-        {
-            continue; // 不够细长 / 不够竖直
-        }
-        LightBar b;
-        b.rect = rr;
-        b.bbox = boundingRect(contours[j]);
-        b.center = rr.center;
-        b.length = len;
-        b.width = wid;
-        b.tilt = tilt;
-        b.area = area;
-        bars.push_back(b);
+    bars.reserve(contours.size());
 
-        rectangle(result, b.bbox, Scalar(255, 0, 0), 1); // 蓝框：灯条候选
+    for (const std::vector<Point> &contour : contours)
+    {
+        const double area = contourArea(contour);
+        if (area < params.minBarArea || area > BAR_MAX_AREA)
+            continue;
+
+        const RotatedRect rect = minAreaRect(contour);
+        const float length = std::max(rect.size.width, rect.size.height);
+        const float width = std::min(rect.size.width, rect.size.height);
+        if (width < 1.0f || length / width < params.minBarAspect)
+            continue;
+
+        const float tilt = barTilt(rect);
+        if (std::abs(tilt) > params.maxBarTilt)
+            continue;
+
+        const double contrast = localContrast(target, contour, params.contrastMargin);
+        if (contrast < params.minLocalContrast)
+            continue;
+
+        LightBar bar{};
+        bar.rect = rect;
+        bar.bbox = boundingRect(contour);
+        bar.center = rect.center;
+        bar.length = length;
+        bar.width = width;
+        bar.tilt = tilt;
+        bar.area = area;
+        bar.localContrast = contrast;
+        bars.push_back(bar);
     }
     return bars;
 }
 
-// [改动] 从基准模式的循环里抽出来的函数：两两配对，找最像装甲板的一对灯条
-bool findArmorPair(const std::vector<LightBar> &bars, int &bestI, int &bestJ)
+static bool choosePair(const std::vector<LightBar> &bars, const DetectionParams &params,
+                       int &bestLeft, int &bestRight)
 {
-    bestI = -1;
-    bestJ = -1;
-    double bestScore = 1e9;
+    bestLeft = -1;
+    bestRight = -1;
+    double bestScore = std::numeric_limits<double>::infinity();
+
     for (size_t i = 0; i < bars.size(); ++i)
     {
         for (size_t j = i + 1; j < bars.size(); ++j)
         {
-            // [纠错] 原来写的是 `if (L.center.x > R.center.x) continue;`
-            //        但 i<j 只是 vector 的下标顺序，findContours 给出的轮廓顺序并不保证左灯条在前；
-            //        如果右边灯条先被找到，这一对就会被直接跳过 -> 静止时画面不变、顺序固定 -> 一直 NO，
-            //        动起来时轮廓顺序偶尔变了才有命中（这就是“动起来识别更多”的 bug 来源）。
-            //        现在改为自己按 x 坐标决定谁是左、谁是右。
-            const LightBar *pL = &bars[i];
-            const LightBar *pR = &bars[j];
-            if (pL->center.x > pR->center.x)
-            {
-                const LightBar *tmp = pL;
-                pL = pR;
-                pR = tmp;
-            }
-            const LightBar &L = *pL;
-            const LightBar &R = *pR;
+            int leftIndex = static_cast<int>(i);
+            int rightIndex = static_cast<int>(j);
+            if (bars[leftIndex].center.x > bars[rightIndex].center.x)
+                std::swap(leftIndex, rightIndex);
 
-            float lenMin = std::min(L.length, R.length);
-            float lenMax = std::max(L.length, R.length);
-            float lenAvg = 0.5f * (L.length + R.length);
-            float dy = std::fabs(L.center.y - R.center.y);
-            float gap = R.center.x - L.center.x;
+            const LightBar &left = bars[leftIndex];
+            const LightBar &right = bars[rightIndex];
+            const float shortLength = std::min(left.length, right.length);
+            const float longLength = std::max(left.length, right.length);
+            const float averageLength = 0.5f * (left.length + right.length);
+            const float lengthRatio = shortLength / longLength;
+            const float tiltDifference = std::abs(left.tilt - right.tilt);
+            if (lengthRatio < params.minLengthRatio || tiltDifference > params.maxTiltDifference)
+                continue;
 
-            if (lenMin / lenMax < PAIR_MIN_LEN_RATIO) continue;            // 高度不搭
-            if (std::fabs(L.tilt - R.tilt) > PAIR_MAX_TILT_DIFF) continue; // 倾斜不搭
-            if (dy > PAIR_MAX_DY_RATIO * lenAvg) continue;                 // 上下错位太多
-            if (gap < PAIR_MIN_GAP_RATIO * lenAvg) continue;               // 太近
-            if (gap > PAIR_MAX_GAP_RATIO * lenAvg) continue;               // 太远
+            // 沿平均灯条方向测错位，沿垂直于灯条的方向测间距，允许整块板随相机转动。
+            const float rad = (left.tilt + right.tilt) * static_cast<float>(CV_PI / 360);
+            const Point2f down(std::sin(rad), std::cos(rad));
+            const Point2f delta = right.center - left.center;
+            const float offset = std::abs(delta.dot(down)) / averageLength;
+            const float gap = delta.dot(Point2f(down.y, -down.x)) / averageLength;
+            if (gap < params.minGapRatio || gap > params.maxGapRatio ||
+                offset > params.maxVerticalOffsetRatio)
+                continue;
 
-            // 打分：角度差、长度差、上下错位，越小越好
-            double score = std::fabs(L.tilt - R.tilt) / PAIR_MAX_TILT_DIFF
-                         + (1.0 - lenMin / lenMax) / (1.0 - PAIR_MIN_LEN_RATIO)
-                         + dy / (PAIR_MAX_DY_RATIO * lenAvg);
+            // 常见小板正视时约 2.4，侧视会变窄；宽板仍可通过，不让两端恰好水平就胜出。
+            const float gapCost = std::max({1.55f - gap, 0.f, gap - 2.4f});
+            const double score = gapCost + tiltDifference / 30.f + (1.f - lengthRatio)
+                               + 0.5f * offset - std::min({left.localContrast, right.localContrast, 120.0}) / 240.0;
             if (score < bestScore)
             {
                 bestScore = score;
-                bestI = (int)i;
-                bestJ = (int)j;
+                bestLeft = leftIndex;
+                bestRight = rightIndex;
             }
         }
     }
-    return bestI >= 0;
+    return bestLeft >= 0;
 }
 
-// [新增·调试] 检查一对灯条（L 左 R 右）为什么不能配对，返回带数值的原因；能配对返回空字符串
-std::string pairRejectReason(const LightBar &L, const LightBar &R)
+DetectionResult detectFrame(const Mat &bgr, ColorMode mode,
+                            const DetectionParams &params)
 {
-    float lenMin = std::min(L.length, R.length);
-    float lenMax = std::max(L.length, R.length);
-    float lenAvg = 0.5f * (L.length + R.length);
-    float dy = std::fabs(L.center.y - R.center.y);
-    float gap = R.center.x - L.center.x;
-    if (lenMin / lenMax < PAIR_MIN_LEN_RATIO)
-        return "len " + std::to_string((int)lenMin) + "/" + std::to_string((int)lenMax);
-    if (std::fabs(L.tilt - R.tilt) > PAIR_MAX_TILT_DIFF)
-        return "tilt " + std::to_string((int)L.tilt) + "/" + std::to_string((int)R.tilt);
-    if (dy > PAIR_MAX_DY_RATIO * lenAvg)
-        return "dy " + std::to_string((int)dy);
-    if (gap < PAIR_MIN_GAP_RATIO * lenAvg)
-        return "gap-small " + std::to_string((int)gap);
-    if (gap > PAIR_MAX_GAP_RATIO * lenAvg)
-        return "gap-big " + std::to_string((int)gap);
-    return "";
-}
+    DetectionResult detection;
+    if (bgr.empty())
+        return detection;
+    if (bgr.type() != CV_8UC3 && bgr.type() != CV_8UC4)
+    {
+        detection.rejectReason = "expected 8-bit BGR or BGRA";
+        return detection;
+    }
 
-// [改动] 从基准模式的循环里抽出来的函数：画装甲板（绿框/黄点/红点），返回装甲板中心
-Point2f drawArmor(Mat &result, const LightBar &L, const LightBar &R)
-{
-    Rect armorBox = L.bbox | R.bbox; // 两个灯条外框合并 = 装甲板外框
-    Point2f armorCenter(armorBox.x + armorBox.width / 2.0f,
-                        armorBox.y + armorBox.height / 2.0f);
+    detection.result = bgr.clone();
 
-    rectangle(result, armorBox, Scalar(0, 255, 0), 2);     // 绿框：装甲板
-    circle(result, L.center, 3, Scalar(0, 255, 255), -1);  // 黄点：灯条中心
-    circle(result, R.center, 3, Scalar(0, 255, 255), -1);
-    line(result, L.center, R.center, Scalar(0, 255, 0), 1);
-    circle(result, armorCenter, 4, Scalar(0, 0, 255), -1); // 红点：装甲板中心
-    return armorCenter;
+    const Mat target = makeMasks(bgr, mode, params, detection.channelMask, detection.colorMask);
+    std::vector<std::vector<Point>> contours;
+    findContours(detection.colorMask, contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+    detection.bars = filterBars(contours, target, params);
+
+    for (const LightBar &bar : detection.bars)
+        rectangle(detection.result, bar.bbox, Scalar(255, 0, 0), 1);
+
+    detection.found = choosePair(detection.bars, params,
+                                 detection.leftBar, detection.rightBar);
+    if (detection.found)
+    {
+        const LightBar &left = detection.bars[detection.leftBar];
+        const LightBar &right = detection.bars[detection.rightBar];
+        const Rect armorBox = left.bbox | right.bbox;
+        detection.center = (left.center + right.center) * 0.5f;
+        rectangle(detection.result, armorBox, Scalar(0, 255, 0), 2);
+        circle(detection.result, left.center, 3, Scalar(0, 255, 255), FILLED);
+        circle(detection.result, right.center, 3, Scalar(0, 255, 255), FILLED);
+        line(detection.result, left.center, right.center, Scalar(0, 255, 0), 1);
+        circle(detection.result, detection.center, 4, Scalar(0, 0, 255), FILLED);
+    }
+    else if (detection.bars.empty())
+        detection.rejectReason = "need 2 bars";
+    else if (detection.bars.size() == 1)
+        detection.rejectReason = "only 1 bar";
+    else
+        detection.rejectReason = "no valid pair";
+
+    return detection;
 }
