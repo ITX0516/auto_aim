@@ -7,11 +7,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(OpenCV REQUIRED)
 message(STATUS "OpenCV: ${OpenCV_VERSION}")
 
-# 以后新增 .cpp 文件，在这里加一行
 add_executable(auto_aim
     src/main.cpp
     src/detector.cpp
 )
-
 target_include_directories(auto_aim PRIVATE include)
 target_link_libraries(auto_aim PRIVATE ${OpenCV_LIBS})
+
+# 人工逐帧测试工具：与主程序共用 src/detector.cpp
+add_executable(manual_test
+    test/manual_test.cpp
+    src/detector.cpp
+)
+target_include_directories(manual_test PRIVATE include)
+target_link_libraries(manual_test PRIVATE ${OpenCV_LIBS})
