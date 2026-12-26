@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "params.hpp"
+#include "detection_params.hpp"
 
 struct LightBar
 {

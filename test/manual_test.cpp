@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "detector.hpp"
+#include "armor_detector.hpp"
 
 using namespace cv;
 

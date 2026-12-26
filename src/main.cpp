@@ -5,7 +5,7 @@
 #include <opencv2/opencv.hpp>
 #include <string>
 
-#include "detector.hpp"
+#include "armor_detector.hpp"
 
 using namespace cv;
 
